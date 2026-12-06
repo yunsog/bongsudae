@@ -7,8 +7,9 @@ This one relays news from your routers.
 
 Bongsudae is a BMP (BGP Monitoring Protocol, RFC 7854) collector written in Go.
 Routers send BMP to it over TCP; it keeps the routes of every peer in memory,
-publishes them to Kafka in the OpenBMP v1.7 message format (or JSON) and answers
-questions about them over an HTTP API.
+publishes them to Kafka in the OpenBMP v1.7 message format (or JSON), to
+Elasticsearch and to a TCP stream, and answers questions about them over
+an HTTP API.
 
 It is a single binary meant as a drop-in replacement for the OpenBMP
 collector (`openbmpd`) for consumers that read the `openbmp.parsed.*` topics.
@@ -17,7 +18,7 @@ and documents the difference
 ([docs/kafka.md](docs/kafka.md)).
 
 Bongsudae runs in production with a few dozen routers and about 1,700 peers
-(77 million routes). It is new software : please compare it with your current
+(68 million routes). It is new software : please compare it with your current
 collector before relying on it. See [CHANGELOG.md](CHANGELOG.md) for what changed
 in each release.
 
@@ -39,6 +40,16 @@ in each release.
   lines (`kafka.format = json`), plus `bmp_raw` = every received BMP message
   unchanged. The messages of one peer stay in order; `kafka.key_buckets` spreads
   a big peer over several partitions while keeping the order per prefix.
+- **Elasticsearch output** (0.5.0+, `[elastic]`) : route / peer / router rows
+  written straight to Elasticsearch with `_bulk`, one document per row, daily
+  indexes. Optional iBGP filter, sampling of noisy prefixes, IP-to-name file.
+  A bounded queue absorbs outages; when it is full rows are dropped and counted,
+  router reading never waits. Kafka is optional (`kafka.brokers =` empty = off).
+- **TCP stream** (0.5.0+, `[stream]`) : the same openbmp lines over plain TCP
+  for programs without a Kafka client. A new connection first gets the current
+  routing tables (snapshot), then live lines, with nothing lost or doubled;
+  del lines carry the withdrawn route's origin AS. A consumer that falls behind
+  is disconnected alone.
 - **Forwarding rules** : choose the `unicast_prefix` topics per router or per
   peer (or none), changed at run time through the API.
 - **HTTP API** : routers, peers, per-peer routing tables, prefix lookup
@@ -49,7 +60,8 @@ in each release.
   (`bongsudae -status ...`).
 - **Hitless upgrade** : `bongsudae -upgrade` hands the router sessions and the
   routing tables to the new binary (same pid). Routers do not reconnect and do not
-  resend their tables; if anything fails the old process keeps running.
+  resend their tables, and live TCP stream consumers stay connected (0.5.0+);
+  if anything fails the old process keeps running.
 - **Robust input** : allow list, first message must be Initiation within 10 s,
   limited connections waiting for Initiation (per address and in total),
   1 MB message limit, a bad message affects only itself (never the session or
@@ -74,9 +86,9 @@ Static binaries (no C library), so they run on any Linux distribution.
 The arm64 binary is not yet tested on real hardware.
 
 ```
-tar xzf bongsudae_0.3.0_linux_amd64.tar.gz
+tar xzf bongsudae_0.5.0_linux_amd64.tar.gz
 sha256sum -c --ignore-missing SHA256SUMS          # SHA256SUMS from the same release
-sudo install -m 755 bongsudae_0.3.0_linux_amd64/bongsudae /usr/local/bin/bongsudae
+sudo install -m 755 bongsudae_0.5.0_linux_amd64/bongsudae /usr/local/bin/bongsudae
 ```
 
 The archive also has README, CHANGELOG, LICENSE, NOTICE and the example configuration
@@ -128,8 +140,9 @@ without a resend : build it at the same path, then `./bongsudae -upgrade`.
 
 - [User manual](docs/manual.md) : install, options, configuration, operation, upgrade, troubleshooting
 - [HTTP API](docs/api.md) (also served by the collector at `/api/doc`), including `/metrics`
-- [Kafka messages](docs/kafka.md) : topics, fields, JSON format, hashes, differences from openbmpd
-- Introduction slides : [English](docs/bongsudae_v0.4_en.pdf), [Korean](docs/bongsudae_v0.4_ko.pdf)
+- [Kafka messages](docs/kafka.md) : topics, fields, JSON format, hashes, differences from openbmpd,
+  the TCP stream (section 9) and the Elasticsearch output (section 10)
+- Introduction slides : [English](docs/bongsudae_en.pdf), [Korean](docs/bongsudae_ko.pdf)
 
 Source code comments are in Korean; command line help, log messages and API errors are in English.
 

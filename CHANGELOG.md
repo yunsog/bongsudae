@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.0 (2026-12-06)
+
+Kafka topics and message format are unchanged.
+
+### New
+
+- **TCP stream** (config `[stream]`, options `-stream`, `-stream-allow`,
+  `-stream-buffer`) : the same openbmp lines as Kafka (`unicast_prefix`,
+  `peer`, `router`, topic name in front) over TCP for consumers that do not
+  use Kafka. A new connection first gets the current route tables
+  (router init, peer up, route adds, then `snapshot_end`), then live lines,
+  with nothing lost or doubled between the two. del lines carry the origin AS
+  of the withdrawn route (stream only). A consumer that falls behind by
+  `stream.buffer` MB is disconnected; router reading never waits.
+  `/api/stats` `stream`, `/metrics` `bongsudae_stream_*`. See docs/kafka.md
+  section 9. On `-upgrade`, consumers in the live phase keep their
+  connection (handover state format 3).
+- **Elasticsearch output** (config `[elastic]`, options `-elastic*`) :
+  unicast_prefix / peer / router / l3vpn / flowspec rows written straight to
+  Elasticsearch with `_bulk`, one document per row, in daily indexes
+  (`bmp-<date>`, `bmpvpn-<date>`, `bmpflowspec-<date>`). Optional iBGP filter (`local_as`, `ibgp` = all / none / routers,
+  `ibgp_skip_between`; everything is stored by default),
+  sampling of noisy prefixes, and an `IP<TAB>name` file for router / peer
+  names. Rows wait in a bounded queue (`elastic.buffer`); when Elasticsearch
+  cannot keep up they are dropped and counted, router reading never waits.
+  `/api/stats` `elastic`, `/metrics` `bongsudae_es_*`. See docs/kafka.md
+  section 10.
+- Kafka is optional : an empty `kafka.brokers` (`-kafka ""`) sends nothing to
+  Kafka (no bmp_raw either).
+
+### Changed
+
+- The introduction slides in the repository now have fixed names,
+  `docs/bongsudae_en.pdf` and `docs/bongsudae_ko.pdf` (the version is on the
+  cover). Older versions are in the `docs/` folder of their tags.
+
 ## 0.4.0 (2026-11-20)
 
 Existing topics and their message format are unchanged, except that the `peer`

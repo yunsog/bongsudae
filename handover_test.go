@@ -33,7 +33,7 @@ func TestHandoverFields(t *testing.T) {
 	}
 	check(router{}, []string{"ip", "hash", "peers", "routerSeq", "peerSeq", "terminated", "connGen", "sysName", "sysDescr", "up", "since",
 		"lastMsg", "connects", "typeCount", "errors", "noOpen", "lastTerm", "lastReset", "lastResetWhy"},
-		[]string{"mu", "byID", "stat", "sink", "enc"}) // byID = 찾을 때 다시 채움, stat = 판 올리기 직전에 기록하고 0, sink / enc = 줄 버퍼
+		[]string{"mu", "byID", "stat", "sink", "enc", "st"}) // byID = 찾을 때 다시 채움, stat = 판 올리기 직전에 기록하고 0, sink / enc = 줄 버퍼, st = 메시지 하나 동안 (TCP 스트림)
 	check(peer{}, []string{"key", "ip", "ipStr", "rd", "typ", "flags", "as", "bgpID", "bgpIDRaw", "bmpStats", "bmpStatsAt", "up", "gotUp",
 		"noOpen", "since", "localIP", "localPort", "rmtPort", "holdSent", "holdRecv", "sentCaps", "recvCaps", "infoData", "tableName", "addPathV4", "addPathV6",
 		"famV4", "famV6", "fams", "addPathFams", "downReason", "hist", "views"},

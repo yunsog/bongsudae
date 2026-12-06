@@ -606,3 +606,135 @@ All hashes are lower-case hex MD5 of the concatenated inputs (strings as text, n
 | C_HASH_ID | option `-chash`; if empty, md5(host name) |
 
 peer_hash, hash and base_attr_hash use the same method as openbmpd (checked against openbmpd output); only router_hash differs.
+
+## 9. TCP stream (0.5.0+, config `[stream]`)
+
+A TCP output for consumers that do not use Kafka. Each line is a line from this document with the topic name and a tab in front.
+Kafka output and existing Kafka consumers are unchanged (turning the stream on does not change a single Kafka byte).
+
+- Address `stream.listen`, allowed clients `stream.allow` (others are closed at once), up to 4 consumers at a time (more get a `stream\terror\t…` line and are closed)
+- Line kinds: `unicast_prefix` (32 fields), `peer` (31), `router` (12) only. No address-family topics (l3vpn ...) and no bmp_raw
+- Only with `-format openbmp` (not started with json). Rows the forwarding rules do not send are not in the stream either
+
+### 9.1 Connection
+
+```
+consumer -> (optional, within 3 s) views=in-pre,loc-rib   views whose route lines to receive (none or views=all = all)
+collector -> stream	hello	0.5.0	views=all
+             openbmp.parsed.router	init	0	…           per router: router init (routers with a live BMP session)
+             openbmp.parsed.peer	up	0	…               per peer of that router: peer up (peers that are up)
+             openbmp.parsed.unicast_prefix	add	0	…     that peer's routes (add lines made from the route table)
+             …
+             stream	snapshot_end	<snapshot lines>     end of the snapshot (router, peer and route lines counted)
+             openbmp.parsed.unicast_prefix	del	123	…    then live lines (the same lines as Kafka, same seq)
+             stream	keepalive	2026-11-23 12:00:00      every 30 s (UTC). No line for 60 s = treat the stream as dead
+```
+
+- View names: `in-pre`, `in-post`, `out-pre`, `out-post`, `loc-rib` (as in the API `view=`). The choice applies to **both the snapshot and live** route lines (router / peer lines are always sent)
+- A first line other than `views=` gets `stream\terror\t…` and the connection is closed. Anything else the consumer sends is read and discarded
+
+### 9.2 Snapshot lines (made from the route table)
+
+| Field | Difference from live lines |
+|---|---|
+| seq | `0` |
+| timestamp | time of the last add of that route (seconds, microseconds 0) |
+| peer up local_asn (12), local_bgp_id (15) | empty (not kept in the peer state). Other peer fields are from that Peer Up |
+| router init init_data (8) | empty |
+
+Other route line fields (hashes, AS_PATH, communities ...) are the same as the Kafka line made from the same UPDATE.
+Families not in `bmp.rib` have no route lines (router / peer lines only).
+
+### 9.3 Nothing lost, nothing doubled
+
+The snapshot copies one peer at a time under the router lock, and that peer's live lines are sent only for changes after the copy.
+So snapshot + live = every route table change once, in order (no offsets to manage as with Kafka).
+Live lines of peers already copied are mixed into the snapshot: apply every line as it comes, also before `snapshot_end`.
+
+### 9.4 origin_as on del lines (stream only)
+
+Field 16 `origin_as` of a `unicast_prefix` del line holds **the origin of the withdrawn route** (the route of that router / peer / view / path id before the delete; `{a,b}` for an AS_SET).
+Empty if the route was not in the route table. Kafka del lines stay empty.
+A consumer can count peers per (prefix, origin) without keeping every route.
+
+### 9.5 Slow consumers, disconnects
+
+- Live lines go through a per-consumer buffer of `stream.buffer` MB (default 256). A consumer that falls that far behind is **disconnected** (router reading and Kafka never wait). Log `stream <addr> : closed (slow)`, metric `bongsudae_stream_closed_total{reason="slow"}`
+- The snapshot is made only as fast as the consumer reads (collector memory = one peer's copied routes). A single write blocked for 60 s closes the connection
+- On reconnect everything starts again from the snapshot
+- `-upgrade` (state format 3, 0.5.0+): **consumers in the live phase keep their connection**; nothing changes on the consumer side. While routers are paused, queued lines are written out and the socket is passed to the new process, which goes on with the next live line (no hello, no snapshot, nothing lost or doubled; no lines for the few seconds of the pause).
+  The new process reads its route tables (seconds) before reading routers again, so del lines keep their origin_as (the pause is that much longer, only when consumers were passed)
+- Not passed (they reconnect and get a snapshot): consumers still in the snapshot, consumers whose queue is not written within 5 s, an old or new binary that does not know state format 3, consumers now outside the new `stream.allow`
+- Size: about 68 million routes = about 24 GB of snapshot; at 50,000 lines/s a consumer needs about 23 minutes (the collector makes a line in about 5 µs). Live is about 3,000 lines/s, over 50,000 lines/s while routers resend their tables
+
+---
+
+## 10. Elasticsearch output (0.5.0+, config `[elastic]`)
+
+bongsudae can write to Elasticsearch directly, without Kafka in between. Each row sent to Kafka (sections 3 to 5, 3-2, 3-4) becomes one document, sent with `_bulk`.
+The document layout is the one an earlier Kafka-to-Elasticsearch consumer used, so existing indexes and dashboards keep working.
+
+- Works next to Kafka, or alone (empty `kafka.brokers`, no bmp_raw then)
+- `-format openbmp` only (with json the collector does not start)
+
+### 10-1. Indexes
+
+| Row (topic) | Index | action |
+|---|---|---|
+| unicast_prefix | `<index>-<date>` (default `bmp-2026-11-28`) | `add`, `del` |
+| peer | same | `peer_up`, `peer_down` |
+| router | same | `router_init`, `router_term` |
+| l3vpn (VPNv4 / VPNv6) | `<index>vpn-<date>` | `add`, `del` |
+| flowspec | `<index>flowspec-<date>` | `add`, `del` |
+
+- Date = the date of the document `timestamp` (UTC). Other family topics (labeled, multicast, evpn ...) are not sent
+- unicast_prefix: only rows that the forwarding rules send to the default topic `unicast_prefix`
+
+### 10-2. Document fields
+
+`timestamp` = `@timestamp` = the BMP time of the row as `2026-11-28T01:02:03.456+00:00` (milliseconds, truncated).
+If it cannot be read, is more than 6 hours old or more than 5 minutes ahead, the **time of sending** is used and `badtime` is counted (common for peer up rows: the time the session came up).
+If a number field (peer_asn, as_path_count, med ...) is not a number, the row is dropped.
+`router`, `peer_ip`, `next_hop`, `originator_id` = the address replaced by its name from the names file (10-3), or the address itself.
+
+**unicast_prefix** (parentheses = field number in the row, section 3)
+
+| Fields | add | del |
+|---|---|---|
+| action (0), router (4), peer_ip (7), peer_asn (8, number), timestamp / @timestamp (9), prefix (10 `/` 11), is_ipv4 (12 = `1`) | yes | yes |
+| origin (13), as_path (14, leading space kept), as_path_count (15, number, empty = 0), origin_as (16, text), next_hop (17), med (18, number), community_list (21), ext_community_list (22) | yes | |
+| is_pre_policy (29 = `1`), is_adj_in (30 = `1`) | yes | yes |
+| large_community_list (31, empty if missing) | yes | |
+| local_pref (19, number), cluster_list (23), originator_id (26): **only when the peer AS is in `local_as`** (iBGP, Loc-RIB: attributes that only mean something inside the AS) | yes | |
+
+**peer** (section 4): action `peer_up` / `peer_down`, router (6), peer_ip (9), peer_asn (8), timestamp (7), is_pre_policy (26).
+For down, reason = `<24> (bmp <21>, bgp <22>/<23>)` (e.g. `admin shutdown (bmp 1, bgp 6/2)`)
+
+**router** (section 5): action `router_init` / `router_term`, router (4), timestamp (10). For term, reason = `<7> (term <6>)`
+
+**l3vpn** (section 3-2): action, router, peer_ip, peer_asn, timestamp, family (`vpnv4` / `vpnv6`), rd (31), rd_type (32), prefix, is_ipv4, path_id (27), is_pre_policy, is_adj_in, labels (28, when present).
+add also: origin, as_path (spaces trimmed), as_path_count, origin_as, next_hop, med, local_pref, community_list, ext_community_list, cluster_list, originator_id (26, empty if none), large_community_list (33).
+Number fields that are not numbers become 0 (the row is kept, unlike unicast)
+
+**flowspec** (section 3-4): action, router, peer_ip, peer_asn, timestamp, family (`ipv4-flowspec`, `ipv6-flowspec`, with an rd `vpnv4-flowspec` / `vpnv6-flowspec`), is_ipv4 (10), rule (12), path_id (40), is_pre_policy (41), is_adj_in (42), rd (11, when present),
+components dst_prefix ... flow_label (13 to 25, empty ones left out), traffic_rate (26, float, `0.0` = drop), traffic_action (27), redirect (28), traffic_marking (29, number) (when present).
+add also: origin (30), as_path (31), as_path_count, origin_as, next_hop (34), med, local_pref, community_list, ext_community_list, large_community_list (39)
+
+### 10-3. Filters, sampling, names (changed by reload)
+
+- **iBGP filter** (unicast_prefix / peer only): with no settings, every row is stored, iBGP or eBGP
+  - iBGP = rows whose peer AS is one of `local_as`. **Loc-RIB rows (peer address 0.0.0.0 / ::) are not iBGP** and are always stored, as are eBGP rows
+  - `ibgp = all` (default) stored, `none` not stored, `routers` stored only when the router is in `ibgp_routers`
+  - In addition, iBGP rows are not stored when both the router and the peer are in `ibgp_skip_between` (e.g. between route reflectors)
+- **Sampling** (unicast_prefix only): prefixes found in the `prefix` field of `sample_index` documents (read every 10 minutes, up to 1000) are sent only `sample_keep` of the time (default 0.01 = 1 %). For prefixes with far too many updates. If reading fails, the previous list is kept
+- **Names file** (`names`): one `IP<TAB>name` per line (# lines and empty lines skipped). Addresses are compared in canonical form (`2001:DB8:0::1` = `2001:db8::1`); if an address appears twice the later line wins. Re-read on reload and when the file changes (modification time checked every minute); a file with a bad line is not used (the previous list is kept and the error logged)
+
+### 10-4. Sending, and when Elasticsearch is slow
+
+- Router goroutines only put messages in a queue (`buffer` MB). **When the queue is full, new messages are dropped and their rows counted** (`es_drop`): router reading and Kafka never wait for Elasticsearch
+- Each of `workers` workers takes messages from the queue, builds documents, and sends one `_bulk` per 5000 documents or 5 seconds (request timeout 30 s)
+- Retried: HTTP 429 / 5xx / connection errors (the same batch, waiting 1 s, doubling up to 30 s). If only some documents get 429, only those are sent again
+- Not retried: other 4xx for the whole request, and per-document errors such as mapping errors: counted as `es_fail`, one log line
+- On exit (SIGTERM) and on `-upgrade` (before exec, with routers paused): the queue is sent for up to 10 s; what is left is logged as `elastic flush timeout : ...`
+- Speed: one worker builds about 110,000 unicast documents per second
+- Status: `es_docs= es_drop= es_fail=` in the minute stat line (that minute), `elastic` in `/api/stats` (totals), `bongsudae_es_*` in `/metrics`

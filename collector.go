@@ -42,6 +42,7 @@ type router struct {
 	stat       stats            // 1 분 통계 (logStat 이 모아서 0 으로)
 	sink       rowSink          // unicast_prefix 줄 버퍼 (UPDATE 마다 다시 씀, row.go)
 	enc        rowEnc
+	st         streamScratch // TCP 스트림에 넘길 것 (메시지 하나 동안, stream.go)
 
 	// 현황 (웹 API)
 	sysName, sysDescr string                   // Initiation
@@ -75,6 +76,8 @@ type collector struct {
 	rib   map[family]bool
 	noRIB bool
 	on    ribOn
+	// stream : TCP 스트림 (설정 [stream], stream.go). nil = 없음
+	stream *streamHub
 	// json : Kafka 메시지를 JSON 으로 (-format json, 0.2.0, jsonrow.go). false = openbmp v1.7 (기본)
 	json    bool
 	seq     atomic.Uint64 // 줄 번호 (줄마다 1 씩, 여러 goroutine 이 함께 씀)
@@ -212,6 +215,10 @@ func (c *collector) routeMon(r *router, b []byte, now time.Time) ([]outMsg, erro
 		r.stat.addOther(f, 1)
 	}
 	v := viewOf(h.typ, h.flags) // 보기 (In / Out, pre / post, Loc-RIB) 마다 라우팅 테이블 따로 (rib.go)
+	r.st.view, r.st.peer, r.st.ok, r.st.dels = v, p.key, false, r.st.dels[:0]
+	if c.stream.active() { // TCP 스트림 : 지울 경로의 origin 을 라우팅 테이블에서 지우기 전에 (stream.go)
+		r.st.prepDel(c, p, v, u)
+	}
 	if c.noRIB {
 		p.countOnly(v, u, now)
 	} else {
@@ -232,6 +239,7 @@ func (c *collector) updateMsgs(r *router, rp *rowPeer, u *update) []outMsg {
 	r.stat.add += nAdd
 	r.stat.del += nDel
 	seq := c.seq.Add(uint64(nAdd+nDel)) - uint64(nAdd+nDel) // 이 묶음의 첫 번호 - 1
+	r.st.delFirst = seq + uint64(nAdd) + 1                  // TCP 스트림 : del 줄의 seq -> origin (stream.go)
 	topics := c.rules.topics(rp.routerIP, rp.peerIP)
 	if len(topics) == 0 {
 		r.stat.dropped += nAdd + nDel // 규칙 = 보내지 않음 : 줄을 만들지 않음
@@ -464,7 +472,9 @@ func downReasonName(code string) string {
 func (c *collector) handle(ip, hash string, msg []byte, now time.Time) []outMsg {
 	r := c.lockRouter(ip, hash)
 	defer r.mu.Unlock()
-	return c.safeProcess(r, msg, now)
+	out := c.safeProcess(r, msg, now)
+	c.stream.tap(r, out) // TCP 스트림 (r.mu 안 : 스냅숏과 순서가 맞음)
+	return out
 }
 
 // handleConn : tcp 입력의 메시지 하나. gen 이 지금 연결 번호가 아니면 (새 연결이 이어 받음) 처리하지 않고 false
@@ -474,7 +484,9 @@ func (c *collector) handleConn(ip string, gen uint64, msg []byte, now time.Time)
 	if gen != r.connGen {
 		return nil, false
 	}
-	return c.safeProcess(r, msg, now), true
+	out := c.safeProcess(r, msg, now)
+	c.stream.tap(r, out)
+	return out, true
 }
 
 // connStart : TCP 새 연결 (첫 메시지 = Initiation 직전). 돌려주는 것 = 연결 번호 (connClosed 에 다시 줌)
@@ -494,7 +506,9 @@ func (c *collector) connClosed(ip, why string, gen uint64, now time.Time) []outM
 	if gen != r.connGen {
 		return nil
 	}
-	return c.routerClosed(r, why, now)
+	out := c.routerClosed(r, why, now)
+	c.stream.tap(r, out)
+	return out
 }
 
 // validIP : 라우터 주소 글자 검사 (Kafka 머리의 R_IP 등)
@@ -564,7 +578,13 @@ func (c *collector) logStat(p *producer) {
 		r.stat = stats{}
 		r.mu.Unlock()
 	}
-	log.Printf("stat routers=%d %s%s kafka_fail=%d%s", len(rs), total.String(), raw, fails, topics)
+	es := ""
+	if p != nil && p.es != nil {
+		d, dr, f := p.es.minuteCounts()
+		m.Elastic = &esMinuteJSON{Docs: d, Dropped: dr, Failed: f}
+		es = fmt.Sprintf(" es_docs=%d es_drop=%d es_fail=%d", d, dr, f)
+	}
+	log.Printf("stat routers=%d %s%s kafka_fail=%d%s%s", len(rs), total.String(), raw, fails, es, topics)
 	m.Routers, m.Counts = len(rs), total.counts()
 	if len(total.otherFam) > 0 {
 		m.OtherFamilies = map[string]int{}

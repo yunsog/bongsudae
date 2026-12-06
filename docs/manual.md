@@ -153,7 +153,7 @@ Options with a "Config key" can also be set in the config file (section 5). "Rel
 
 | Option | Default | Config key | Reload | Meaning |
 |---|---|---|---|---|
-| `-kafka` | `127.0.0.1:9092` | `kafka.brokers` | restart | Kafka bootstrap address |
+| `-kafka` | `127.0.0.1:9092` | `kafka.brokers` | restart | Kafka bootstrap address. Empty = no Kafka output (0.5.0+, no bmp_raw either; Elasticsearch / TCP stream only) |
 | `-partitions` | `8` | `kafka.partitions` | restart | Partitions of topics the collector creates (existing topics are not changed) |
 | `-replication` | `1` | `kafka.replication` | restart | Replication factor of topics the collector creates |
 | `-retention` | `90m` | `kafka.retention` | restart | Retention (retention.ms) of topics the collector creates, at least 1m |
@@ -171,6 +171,28 @@ Options with a "Config key" can also be set in the config file (section 5). "Rel
 |---|---|---|---|---|
 | `-http` | (empty = off) | `http.listen` | restart | API address (`:5001` = all interfaces, `127.0.0.1:5001` = local only) |
 | `-http-allow` | (empty = everyone) | `http.allow` | live | Allowed addresses / prefixes; others get 403. Empty = rely on the firewall only |
+| `-stream` | (empty = off) | `stream.listen` | restart | TCP stream address (0.5.0+, section 6.8a). tcp / kafka input, `-format openbmp` only |
+| `-stream-allow` | (empty = everyone) | `stream.allow` | live | TCP stream allowed addresses / prefixes; others are closed. On reload, consumers now outside are disconnected |
+| `-stream-buffer` | `256` | `stream.buffer` | restart | TCP stream live buffer per consumer (MB); a consumer that fills it is disconnected |
+
+**Elasticsearch (0.5.0+, section 6.8b, docs/kafka.md section 10)**
+
+| Option | Default | Config key | Reload | Meaning |
+|---|---|---|---|---|
+| `-elastic` | (empty = off) | `elastic.url` | restart | Elasticsearch URL `http(s)://host:9200`. tcp / kafka input, `-format openbmp` only |
+| `-elastic-key` | (empty = no auth) | `elastic.key` | restart | API key file (600, encoded form on one line -> `Authorization: ApiKey ...`) |
+| `-elastic-ca` | (empty = system CAs) | `elastic.ca` | restart | CA (PEM) to verify the https certificate |
+| `-elastic-insecure` | `false` | `elastic.insecure` | restart | Do not verify the https certificate |
+| `-elastic-index` | `bmp` | `elastic.index` | restart | Index name prefix (`<prefix>-<date>`, `<prefix>vpn-<date>`, `<prefix>flowspec-<date>`). `-input kafka` needs `test-*` |
+| `-elastic-buffer` | `1024` | `elastic.buffer` | restart | Queue (MB). When full, new rows are dropped and counted (router reading never waits) |
+| `-elastic-workers` | `4` | `elastic.workers` | restart | Workers that build documents and send _bulk requests |
+| `-elastic-local-as` | (empty = no iBGP filter) | `elastic.local_as` | live | Local AS numbers (comma separated). Rows of peers in these ASes are iBGP (Loc-RIB rows are not) |
+| `-elastic-ibgp` | `all` | `elastic.ibgp` | live | iBGP rows: `all` (stored), `none` (not stored), `routers` (stored only from `ibgp_routers`) |
+| `-elastic-ibgp-routers` | (empty) | `elastic.ibgp_routers` | live | With `ibgp = routers`, the routers whose iBGP rows are stored |
+| `-elastic-ibgp-skip-between` | (empty) | `elastic.ibgp_skip_between` | live | iBGP rows are not stored when both the router and the peer are in this list (e.g. between route reflectors) |
+| `-elastic-sample-index` | (empty = off) | `elastic.sample_index` | restart | Index of documents with a `prefix` field (read every 10 minutes). Only `sample_keep` of those prefixes' unicast rows are sent |
+| `-elastic-sample-keep` | `0.01` | `elastic.sample_keep` | live | Share of sampled prefix rows that are sent (0 to 1) |
+| `-elastic-names` | (empty = addresses) | `elastic.names` | live | File of `IP<TAB>name` lines: router / peer_ip / next_hop / originator_id are written as names. Re-read within a minute when the file changes |
 
 **File mode / check / API client (command line only)**
 
@@ -228,6 +250,21 @@ format  = openbmp                    # (restart) openbmp | json
 [http]
 listen = 127.0.0.1:5001              # (restart) empty = API off
 allow  =                             # empty = everyone (firewall only)
+
+[stream]                             # 0.5.0+ TCP stream (section 6.8a)
+listen =                             # (restart) empty = off
+allow  =                             # empty = everyone
+buffer = 256                         # (restart) MB per consumer
+
+[elastic]                            # 0.5.0+ Elasticsearch output (section 6.8b)
+url     =                            # (restart) empty = off
+key     =                            # (restart) API key file
+index   = bmp                        # (restart)
+buffer  = 1024                       # (restart) MB
+workers = 4                          # (restart)
+local_as =                           # empty = no iBGP filter (everything stored)
+ibgp    = all                        # all | none | routers
+names   =                            # IP<TAB>name file
 ```
 `(restart)` = not applied by reload; needs a restart (section 6.6). A restart means a full resync from all routers.
 
@@ -321,12 +358,15 @@ Re-reads the config file and the rules file while running (not a restart: connec
 | `bmp.allow` | Next connection. Current connections from routers no longer allowed are closed at once (router term 65534 `Closed by collector: not in bmp.allow (config reload)`) |
 | `bmp.raw` | Next message (when turned on, the topic is created if missing) |
 | `http.allow` | Next request |
+| `stream.allow` | Next connection; current consumers now outside are disconnected |
+| `elastic.local_as`, `elastic.ibgp`, `elastic.ibgp_routers`, `elastic.ibgp_skip_between`, `elastic.sample_keep`, `elastic.names` | Next batch (the names file contents also within a minute of a change, without reload) |
 | rules file contents | Next UPDATE |
 
 | Needs restart | Why |
 |---|---|
-| `bmp.listen`, `http.listen` | The socket must be re-opened |
+| `bmp.listen`, `http.listen`, `stream.listen`, `stream.buffer` | The socket must be re-opened (the buffer is set per connection) |
 | `kafka.brokers`, `kafka.prefix`, `kafka.key_buckets`, `kafka.format`, `bmp.chash` | Changing destination, keys, format or hashes would confuse consumers |
+| `elastic.url`, `key`, `ca`, `insecure`, `index`, `buffer`, `workers`, `sample_index` | Connection / queue / workers are made anew (`-upgrade` is enough, no resync) |
 | `paths.*` | Moving files while running is risky |
 
 ### 6.7 Hitless upgrade (0.2.0+, `bongsudae -upgrade`)
@@ -354,6 +394,27 @@ Like nginx's binary upgrade: **the same pid** execs the new file, so for systemd
 - State formats (0.3.0+): 1 = 0.2 (one routing table per peer), 2 = 0.3 (routing tables and counters per view). 0.3 reads both and writes the newest one the new binary reads,
   so 0.2 -> 0.3 and a rollback 0.3 -> 0.2 are both hitless (the rollback writes format 1; it is refused if a peer has two or more views, which format 1 cannot hold).
 - Tested with 25 simulated routers sending continuously while the collector was upgraded every 6 s (31 times, alternating old and new releases): the Kafka output matched a single uninterrupted run row by row
+
+### 6.8a TCP stream (0.5.0+, config `[stream]`, details: docs/kafka.md section 9)
+Sends the same lines as Kafka (with the topic name in front) over TCP to consumers that do not use Kafka.
+On connect the current route table comes first (router init -> peer up -> route adds, ending with `stream\tsnapshot_end`), then live lines.
+del lines carry the origin_as of the withdrawn route (stream only; Kafka lines are unchanged).
+
+- Slow consumers: when a consumer's buffer (`stream.buffer` MB) is full, only that connection is closed. Router reading and Kafka never wait (unlike 6.3)
+- The snapshot is made only as fast as the consumer reads; a router waits only while one of its peers is copied (tens of ms for a million routes)
+- `-upgrade`: the listener **and the connections of consumers in the live phase** are passed to the new process (state format 3: consumers just see a few quiet seconds, no new snapshot). Consumers still in the snapshot are closed (they reconnect and start again). When consumers were passed, the new process loads its route tables before reading routers (a longer pause, so del origins are not lost). Details: kafka.md 9-5
+- Status: `stream` in `/api/stats`, `bongsudae_stream_*` in `/metrics`, log lines `stream <addr> : connected / snapshot done / closed (<reason>)`
+- Families with the route table off (`bmp.rib`) have no snapshot route lines and no del origin
+
+### 6.8b Elasticsearch output (0.5.0+, config `[elastic]`, details: docs/kafka.md section 10)
+The unicast_prefix / peer / router / l3vpn / flowspec rows sent to Kafka are turned into documents and sent straight to Elasticsearch `_bulk`.
+
+- Works next to Kafka, or alone (empty `kafka.brokers`)
+- Elasticsearch slow or down: rows wait in a queue (`elastic.buffer` MB) and requests are retried (429 / 5xx / connection errors). When the queue is full, new rows are dropped and counted (`es_drop`). Router reading and Kafka never wait
+- On exit and on `-upgrade`, the queue is sent for up to 10 s (an upgrade may pause routers that much longer); what is left is logged
+- Filters / sampling / the names file change on reload (6.6)
+- Status: `es_docs= es_drop= es_fail=` in the minute stat line, `elastic` in `/api/stats`, `bongsudae_es_*` in `/metrics`, error lines `elastic bulk : ...` (the same text once a minute)
+- Tests: `-input kafka` (shadow) needs `-elastic-index test-*` (protects production indexes)
 
 ## 7. Kafka output (details: docs/kafka.md)
 
@@ -447,7 +508,7 @@ The table lists the fixed parts of each line.
 | reload | `config reload failed, running values kept : ...` | Config reload failed; nothing changed |
 | reload | `rules reload (SIGHUP): N changed` / `rules   ...` | Rules file re-read: N changes, then the changed rules |
 | Kafka | `kafka topic ... : unknown topic (deleted / re-created?), re-reading topic metadata` (shadow: `re-subscribing`) | A topic was re-created; recovered without restart (6.3) |
-| stop | `signal : stop accepting, close router connections`, `shutdown : N router connections closed`, `shutdown : flush kafka and exit` | stop / restart |
+| stop | `signal : stop accepting, close router connections`, `shutdown : N router connections closed`, `shutdown : flush outputs and exit` (up to 0.4: `flush kafka and exit`) | stop / restart |
 | conn | `conn <ip>: new connection replaces the old one (closed)` | A new connection from the same router replaced the old one |
 | upgrade | `handover: start (SIGUSR2), checking /var/lib/bongsudae/bongsudae` | Old process: start (6.7) |
 | upgrade | `handover: paused 25 connections in 4ms, kafka flushed in 1ms, state run/bongsudae.state (2434 MB, 76937952 routes) written in ...: exec ...` | Old process: paused, flushed, state written, now exec |
@@ -538,6 +599,23 @@ Notes on the shadow run:
 | `bmp.rib` | `-rib` | restart |
 | `http.listen` | `-http` | restart |
 | `http.allow` | `-http-allow` | live |
+| `stream.listen` | `-stream` | restart |
+| `stream.allow` | `-stream-allow` | live |
+| `stream.buffer` | `-stream-buffer` | restart |
+| `elastic.url` | `-elastic` | restart |
+| `elastic.key` | `-elastic-key` | restart |
+| `elastic.ca` | `-elastic-ca` | restart |
+| `elastic.insecure` | `-elastic-insecure` | restart |
+| `elastic.index` | `-elastic-index` | restart |
+| `elastic.buffer` | `-elastic-buffer` | restart |
+| `elastic.workers` | `-elastic-workers` | restart |
+| `elastic.local_as` | `-elastic-local-as` | live |
+| `elastic.ibgp` | `-elastic-ibgp` | live |
+| `elastic.ibgp_routers` | `-elastic-ibgp-routers` | live |
+| `elastic.ibgp_skip_between` | `-elastic-ibgp-skip-between` | live |
+| `elastic.sample_index` | `-elastic-sample-index` | restart |
+| `elastic.sample_keep` | `-elastic-sample-keep` | live |
+| `elastic.names` | `-elastic-names` | live |
 
 Command-line only options: `-c`, `-input`, `-src`, `-group`, `-from-start`, `-in`, `-out`, `-t`,
 `-status`, `-set`, `-del`, `-post`, `-reload`, `-topics`, `-json`, `-api`, `-upgrade`, `-resume`, `-handover-check`, `-handover-formats`.

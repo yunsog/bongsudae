@@ -44,31 +44,48 @@ import (
 
 // 옵션 (C 의 전역 설정 구조체와 같음)
 var (
-	optConf      = flag.String("c", "", "config file (-input tcp and API commands only). Empty = "+defConfig+" if it exists. Command line options win")
-	optInput     = flag.String("input", "tcp", "input : tcp | kafka | file")
-	optListen    = flag.String("listen", ":5000", "tcp : listen address for BMP")
-	optAllow     = flag.String("allow", "0.0.0.0/0,::/0", "tcp : allowed routers, addresses / prefixes (comma separated). Default = any address (routers are remote; use a firewall or the loopback range to narrow)")
-	optKafka     = flag.String("kafka", "127.0.0.1:9092", "Kafka bootstrap servers")
-	optPrefix    = flag.String("prefix", "openbmp.parsed", "output topic prefix (<prefix>.unicast_prefix / .router / .peer). Tests : openbmp.test")
-	optSrc       = flag.String("src", "openbmp.bmp_raw", "kafka : topic to read (bmp_raw)")
-	optGroup     = flag.String("group", "bmp-test-shadow", "kafka : consumer group")
-	optStart     = flag.Bool("from-start", false, "kafka : a new group starts at the beginning of the topic (replay tests; default = now)")
-	optBucket    = flag.Int("key-buckets", 0, "unicast_prefix Kafka key : 0 = peer hash (one message per UPDATE), N = split rows into N buckets by prefix, key <peer hash>.<bucket> (spreads a big peer over partitions)")
-	optParts     = flag.Int("partitions", 8, "partitions of topics the collector creates (existing topics are not changed)")
-	optRepl      = flag.Int("replication", 1, "replication factor of topics the collector creates")
-	optRetention = flag.Duration("retention", 90*time.Minute, "retention (retention.ms) of topics the collector creates")
-	optFormat    = flag.String("format", "openbmp", "Kafka message format of unicast_prefix / router / peer : openbmp (v1.7, tab separated) or json (one JSON object per line). bmp_raw is unchanged")
-	optRIB       = flag.String("rib", defaultRIB, "address families to keep routing tables for (route counts, prefix lookup API) : list such as ipv4-unicast,ipv6-unicast,vpnv4,ipv4-flowspec, or all, none (default : forward only, much less memory), true (= ipv4-unicast,ipv6-unicast)")
-	optRaw       = flag.Bool("raw", true, "tcp : forward received BMP unchanged to <prefix without .parsed>.bmp_raw (openbmp.parsed -> openbmp.bmp_raw)")
-	optCHash     = flag.String("chash", "", "tcp : C_HASH_ID in message headers (32 hex digits). Empty = md5(host name), like openbmpd without admin_id")
-	optLock      = flag.String("lock", "", "lock file (if another instance holds it : log one line and exit)")
-	optIn        = flag.String("in", "", "file : bmp_raw dump file to read")
-	optOut       = flag.String("out", "", "file : output dump file prefix (<out>.unicast_prefix.dump ...), none = discard")
-	optTest      = flag.Bool("t", false, "check the configuration and rules, then exit")
-	optHTTP      = flag.String("http", "", "HTTP API address : 127.0.0.1:5001 (local) | :5001 (all, use -http-allow / firewall) | empty (off)")
-	optHTTPOK    = flag.String("http-allow", "", "HTTP API allowed clients, addresses / prefixes (comma separated), others get 403. Empty = everyone")
-	optRules     = flag.String("rules", "conf/kafka_rules.json", "Kafka forwarding rules file (read at start and on reload, written on API changes)")
-	optToken     = flag.String("token", "conf/api_token", "API key file for changes (server : checks it, -set / -del / -post / -reload : send it)")
+	optConf       = flag.String("c", "", "config file (-input tcp and API commands only). Empty = "+defConfig+" if it exists. Command line options win")
+	optInput      = flag.String("input", "tcp", "input : tcp | kafka | file")
+	optListen     = flag.String("listen", ":5000", "tcp : listen address for BMP")
+	optAllow      = flag.String("allow", "0.0.0.0/0,::/0", "tcp : allowed routers, addresses / prefixes (comma separated). Default = any address (routers are remote; use a firewall or the loopback range to narrow)")
+	optKafka      = flag.String("kafka", "127.0.0.1:9092", "Kafka bootstrap servers. Empty = no Kafka output (no bmp_raw either, needs -elastic or -stream)")
+	optPrefix     = flag.String("prefix", "openbmp.parsed", "output topic prefix (<prefix>.unicast_prefix / .router / .peer). Tests : openbmp.test")
+	optSrc        = flag.String("src", "openbmp.bmp_raw", "kafka : topic to read (bmp_raw)")
+	optGroup      = flag.String("group", "bmp-test-shadow", "kafka : consumer group")
+	optStart      = flag.Bool("from-start", false, "kafka : a new group starts at the beginning of the topic (replay tests; default = now)")
+	optBucket     = flag.Int("key-buckets", 0, "unicast_prefix Kafka key : 0 = peer hash (one message per UPDATE), N = split rows into N buckets by prefix, key <peer hash>.<bucket> (spreads a big peer over partitions)")
+	optParts      = flag.Int("partitions", 8, "partitions of topics the collector creates (existing topics are not changed)")
+	optRepl       = flag.Int("replication", 1, "replication factor of topics the collector creates")
+	optRetention  = flag.Duration("retention", 90*time.Minute, "retention (retention.ms) of topics the collector creates")
+	optFormat     = flag.String("format", "openbmp", "Kafka message format of unicast_prefix / router / peer : openbmp (v1.7, tab separated) or json (one JSON object per line). bmp_raw is unchanged")
+	optRIB        = flag.String("rib", defaultRIB, "address families to keep routing tables for (route counts, prefix lookup API) : list such as ipv4-unicast,ipv6-unicast,vpnv4,ipv4-flowspec, or all, none (default : forward only, much less memory), true (= ipv4-unicast,ipv6-unicast)")
+	optRaw        = flag.Bool("raw", true, "tcp : forward received BMP unchanged to <prefix without .parsed>.bmp_raw (openbmp.parsed -> openbmp.bmp_raw)")
+	optCHash      = flag.String("chash", "", "tcp : C_HASH_ID in message headers (32 hex digits). Empty = md5(host name), like openbmpd without admin_id")
+	optLock       = flag.String("lock", "", "lock file (if another instance holds it : log one line and exit)")
+	optIn         = flag.String("in", "", "file : bmp_raw dump file to read")
+	optOut        = flag.String("out", "", "file : output dump file prefix (<out>.unicast_prefix.dump ...), none = discard")
+	optTest       = flag.Bool("t", false, "check the configuration and rules, then exit")
+	optHTTP       = flag.String("http", "", "HTTP API address : 127.0.0.1:5001 (local) | :5001 (all, use -http-allow / firewall) | empty (off)")
+	optHTTPOK     = flag.String("http-allow", "", "HTTP API allowed clients, addresses / prefixes (comma separated), others get 403. Empty = everyone")
+	optStream     = flag.String("stream", "", "TCP stream address (Kafka-like openbmp TSV lines with a route table snapshot first) : :5003 | empty (off). tcp / kafka input, -format openbmp")
+	optStreamOK   = flag.String("stream-allow", "", "TCP stream allowed clients, addresses / prefixes (comma separated), others are closed. Empty = everyone")
+	optStreamBuf  = flag.Int("stream-buffer", 256, "TCP stream : live row buffer per consumer in MB, a consumer that falls this far behind is disconnected")
+	optES         = flag.String("elastic", "", "Elasticsearch URL for direct output (http(s)://host:9200) : routes / peers / routers as documents. Empty = off. -format openbmp")
+	optESKey      = flag.String("elastic-key", "", "Elasticsearch : file with the API key (encoded form, sent as \"Authorization: ApiKey ...\"). Empty = no auth")
+	optESCA       = flag.String("elastic-ca", "", "Elasticsearch : PEM file of the CA for https. Empty = system CAs")
+	optESInsec    = flag.Bool("elastic-insecure", false, "Elasticsearch : do not verify the https certificate")
+	optESIndex    = flag.String("elastic-index", "bmp", "Elasticsearch : index name prefix (<prefix>-<date>, <prefix>vpn-<date>, <prefix>flowspec-<date>). -input kafka needs test-*")
+	optESBuf      = flag.Int("elastic-buffer", 1024, "Elasticsearch : message buffer in MB. When full (Elasticsearch slow or down) new rows are dropped and counted")
+	optESWorkers  = flag.Int("elastic-workers", 4, "Elasticsearch : bulk requests sent at the same time")
+	optESLocalAS  = flag.String("elastic-local-as", "", "Elasticsearch : local AS numbers (comma separated). Rows of peers in these ASes are iBGP (Loc-RIB rows are not). Empty = no iBGP filtering")
+	optESIBGPMode = flag.String("elastic-ibgp", "all", "Elasticsearch : iBGP rows (see -elastic-local-as) : all (stored), none (not stored), routers (stored only from -elastic-ibgp-routers)")
+	optESIBGP     = flag.String("elastic-ibgp-routers", "", "Elasticsearch : with -elastic-ibgp routers, the routers (addresses, comma separated) whose iBGP rows are stored")
+	optESSkip     = flag.String("elastic-ibgp-skip-between", "", "Elasticsearch : addresses (comma separated) : iBGP rows are not stored when both the router and the peer are in this list (e.g. between route reflectors)")
+	optESSample   = flag.String("elastic-sample-index", "", "Elasticsearch : index with \"prefix\" documents (read every 10 minutes) : only -elastic-sample-keep of their unicast rows are sent. Empty = off")
+	optESKeep     = flag.Float64("elastic-sample-keep", 0.01, "Elasticsearch : share of sampled prefix rows that are sent (0 to 1)")
+	optESNames    = flag.String("elastic-names", "", "Elasticsearch : file of \"IP<TAB>name\" lines. router / peer_ip / next_hop / originator_id are written as names. Re-read on reload and when the file changes")
+	optRules      = flag.String("rules", "conf/kafka_rules.json", "Kafka forwarding rules file (read at start and on reload, written on API changes)")
+	optToken      = flag.String("token", "conf/api_token", "API key file for changes (server : checks it, -set / -del / -post / -reload : send it)")
 
 	// 웹 API 를 부르는 명령 (status.go) : 인자 = API 경로 (/api/ 뒤), 이름=값 = 질의
 	optStatus = flag.Bool("status", false, "GET    : -status routers 192.0.2.100 peers 198.51.100.33")
@@ -133,6 +150,8 @@ func main() {
 	}
 	ha, _ := parseHTTPAllow(*optHTTPOK)
 	httpAllow.Store(&ha)
+	sa, _ := parseHTTPAllow(*optStreamOK)
+	streamAllow.Store(&sa)
 	if *optTest {
 		rl, err := newRules(*optRules)
 		if err != nil {
@@ -173,6 +192,12 @@ func checkOpts() error {
 	if _, err := parseHTTPAllow(*optHTTPOK); err != nil {
 		return fmt.Errorf("-http-allow : %w", err)
 	}
+	if _, err := parseHTTPAllow(*optStreamOK); err != nil {
+		return fmt.Errorf("-stream-allow : %w", err)
+	}
+	if *optStreamBuf < 1 || *optStreamBuf > 4096 {
+		return fmt.Errorf("-stream-buffer %d : 1 to 4096 (MB)", *optStreamBuf)
+	}
 	if *optParts < 1 || *optParts > 1000 || *optRepl < 1 || *optRepl > 10 || *optRetention < time.Minute {
 		return fmt.Errorf("-partitions 1 to 1000, -replication 1 to 10, -retention at least 1m")
 	}
@@ -186,6 +211,9 @@ func checkOpts() error {
 	if *optBucket < 0 || *optBucket > maxKeyBuckets {
 		return fmt.Errorf("-key-buckets %d : 0 to %d", *optBucket, maxKeyBuckets)
 	}
+	if err := checkESOpts(); err != nil {
+		return err
+	}
 	switch *optInput {
 	case "tcp":
 		_, err := parseAllow(*optAllow)
@@ -196,6 +224,12 @@ func checkOpts() error {
 		}
 		if !strings.HasPrefix(*optGroup, "bmp-test-") {
 			return fmt.Errorf("-group must be bmp-test-* (protects production groups)")
+		}
+		if *optKafka == "" {
+			return errors.New("-input kafka needs -kafka")
+		}
+		if *optES != "" && !strings.HasPrefix(*optESIndex, "test-") {
+			return fmt.Errorf("-input kafka cannot write production indexes (-elastic-index %s) : use test-*", *optESIndex)
 		}
 	case "file":
 		if *optIn == "" || *optOut == "" {
@@ -245,6 +279,12 @@ func run() error {
 	if confPath != "" {
 		log.Printf("config %s : %s", confPath, strings.Join(confApplied, ", "))
 	}
+	if out.cl == nil {
+		log.Printf("kafka : off (-kafka empty)")
+	}
+	if err := startES(ctx, out); err != nil {
+		return err
+	}
 	how := ""
 	if resumeState != nil {
 		how = " (handover)"
@@ -268,6 +308,7 @@ func run() error {
 	go func() {
 		for range hup {
 			reloadConf("SIGHUP")
+			esH.reloadNames() // 이름 파일은 경로가 같아도 내용을 다시 읽음 (0.5.0)
 			rl.reloadLog("SIGHUP")
 		}
 	}()
@@ -285,6 +326,9 @@ func run() error {
 		if err := startAPI(*optHTTP, c, ln); err != nil {
 			return err
 		}
+	}
+	if err := startStreamOpt(ctx, c, hs); err != nil {
+		return err
 	}
 	if *optInput == "kafka" {
 		return runKafka(ctx, *optKafka, *optSrc, *optGroup, c, out)
@@ -307,7 +351,7 @@ func run() error {
 	if err := runTCP(ctx, *optListen, allow, c, out, hs); err != nil {
 		return err
 	}
-	log.Printf("shutdown : flush kafka and exit") // 연결은 정리됨. Flush 는 run 의 defer out.close()
+	log.Printf("shutdown : flush outputs and exit") // 연결은 정리됨. Kafka / Elasticsearch 는 run 의 defer out.close()
 	return nil
 }
 
@@ -343,6 +387,16 @@ func addConfHooks(out *producer) {
 			return ""
 		},
 	}
+	confHooks["stream-allow"] = confHook{ // stream.allow : 새 연결부터, 밖이 된 소비자는 끊음
+		check: func(v string) error { _, err := parseHTTPAllow(v); return err },
+		apply: func(v string) string {
+			list, _ := parseHTTPAllow(v)
+			streamAllow.Store(&list)
+			streamH.reallowIf()
+			return ""
+		},
+	}
+	addESHooks()
 	confHooks["http-allow"] = confHook{ // http.allow : 다음 요청부터
 		check: func(v string) error { _, err := parseHTTPAllow(v); return err },
 		apply: func(v string) string {
@@ -351,6 +405,32 @@ func addConfHooks(out *producer) {
 			return ""
 		},
 	}
+}
+
+// startStreamOpt : TCP 스트림 (-stream 이 있거나 판 올리기로 listener 를 이어 받았을 때). JSON 꼴이면 켜지 않음
+func startStreamOpt(ctx context.Context, c *collector, hs *handoverState) error {
+	ln := hs.streamListener()
+	if *optStream == "" && ln == nil {
+		hs.closeStreams()
+		return nil
+	}
+	if c.json {
+		log.Printf("stream : needs -format openbmp, not started")
+		if ln != nil {
+			ln.Close()
+		}
+		hs.closeStreams()
+		return nil
+	}
+	h, err := startStream(ctx, *optStream, ln, c, *optPrefix, *optStreamBuf)
+	if err != nil {
+		hs.closeStreams()
+		return err
+	}
+	if hs != nil { // 판 올리기 : 실시간 소비자 연결을 이어 감 (0.5.0, 형식 3)
+		hs.adopted = h.adopt(hs.Streams)
+	}
+	return nil
 }
 
 // serveFile : file 입력을 다 처리한 뒤 그 라우팅 테이블로 웹 API 를 열고 kill / Ctrl-C 까지 기다림.

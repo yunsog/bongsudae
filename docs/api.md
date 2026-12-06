@@ -128,6 +128,9 @@ last 60 minutes, plus release, memory and Kafka state. History is lost when the 
 | kafka_fail_total | Produce failures since start, as of that minute |
 | topics | Messages / rows per unicast_prefix topic (forwarding rules): `{"msgs": N, "rows": N}` (0.1 used the keys `Msgs` / `Rows`) |
 | handover | (0.2.0+, tcp input only = this release can do a hitless upgrade; missing = 0.1, `-upgrade` will not work) supported, count (upgrades since the last restart), last_at / from (time of the last upgrade and the release it came from), pause_ms (how long reading from routers was paused), rib_loading (routing tables still loading in the background: route counts / lookups are incomplete), rib_load_ms, last_error / last_error_at (why the last attempt gave up; the old process kept running). `bongsudae -upgrade` reads this |
+| stream | (0.5.0+, only when the TCP stream is on; manual 6.8a, kafka.md section 9) `{"listen": ":5003", "accepted_total": 3, "closed_total": {"slow": 1, "consumer": 1}, "consumers": [{"addr": "192.0.2.14:40000", "since": "…", "views": "all", "phase": "snapshot", "snapshot_rows": 1200000, "live_rows": 3000, "queued_bytes": 52000}]}`. closed_total reasons: slow (buffer full), write (write failed / blocked 60 s), consumer (consumer closed), allow, busy (more than 4), hello (bad first line), shutdown. phase = snapshot / live |
+| elastic | (0.5.0+, only when the Elasticsearch output is on; manual 6.8b, kafka.md section 10) `{"index": "bmp", "docs_total": 1200000, "dropped_total": 0, "failed_total": 0, "badtime_total": 812, "retries_total": 0, "buffer_bytes": 0, "names": 410, "sample_prefixes": 9, "last_ok": "…", "last_fail": "…"}`. dropped = rows not sent (queue full, or left at exit), failed = documents rejected by Elasticsearch, badtime = documents sent with the time of sending instead of the BMP time, names = addresses in the names file, sample_prefixes = sampled prefixes |
+| minutes[].elastic | (0.5.0+, only when on) that minute's `{"docs": 3000, "dropped": 0, "failed": 0}` (same as `es_docs= es_drop= es_fail=` in the minute stat line) |
 | by_router | (0.2.0+, only with `?by_router=1`) router address -> counts in the same form, only for routers that had messages or errors in that minute |
 
 What to watch: whether `counts.errors` or `kafka.fails_total` grows, whether `kafka.last_ok` has stopped for
@@ -156,6 +159,14 @@ Scrape config example: `scrape_configs: [{job_name: bongsudae, static_configs: [
 | bongsudae_kafka_messages_total | counter | kind | produced messages (`unicast_prefix`, `router`, `peer`, `bmp_raw`) |
 | bongsudae_other_afi_total | counter | | routes of unknown shape sent only as NLRI hex to the other_family topic (0.4.0+; 0.3 counted and dropped them) |
 | bongsudae_other_family_total | counter | family | (0.3.0+) the same per address family (`99/9`, `bgp-ls` ...) |
+| bongsudae_stream_consumers | gauge | phase | (0.5.0+, only when the TCP stream is on) connected consumers (`snapshot` / `live`) |
+| bongsudae_stream_closed_total | counter | reason | (0.5.0+) closed or refused connections (`slow` `write` `consumer` `allow` `busy` `hello` `shutdown`). A rising `slow` means a consumer falls behind |
+| bongsudae_es_docs_total | counter | | (0.5.0+, only when the Elasticsearch output is on) documents accepted by Elasticsearch |
+| bongsudae_es_dropped_total | counter | | (0.5.0+) rows not sent (queue full, or left at exit). Rising = Elasticsearch cannot keep up |
+| bongsudae_es_failed_total | counter | | (0.5.0+) documents rejected by Elasticsearch (mapping errors, HTTP 4xx) |
+| bongsudae_es_badtime_total | counter | | (0.5.0+) documents sent with the time of sending instead of the BMP time |
+| bongsudae_es_retries_total | counter | | (0.5.0+) _bulk requests sent again (429 / 5xx / connection errors) |
+| bongsudae_es_buffer_bytes | gauge | | (0.5.0+) bytes waiting in the queue |
 | bongsudae_kafka_fails_total | counter | | Kafka produce failures (absent with file input) |
 | bongsudae_kafka_last_ok_time_seconds | gauge | | Unix time of the last successful produce |
 | go_memstats_heap_alloc_bytes, go_memstats_sys_bytes, go_gc_cycles_total, go_goroutines | | | Go runtime (same names as the Prometheus Go client) |

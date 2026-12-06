@@ -57,6 +57,25 @@ var confKeys = map[string]string{
 	"kafka.replication": "replication",
 	"kafka.retention":   "retention",
 
+	"stream.listen": "stream",
+	"stream.allow":  "stream-allow",
+	"stream.buffer": "stream-buffer",
+
+	"elastic.url":               "elastic",
+	"elastic.key":               "elastic-key",
+	"elastic.ca":                "elastic-ca",
+	"elastic.insecure":          "elastic-insecure",
+	"elastic.index":             "elastic-index",
+	"elastic.buffer":            "elastic-buffer",
+	"elastic.workers":           "elastic-workers",
+	"elastic.local_as":          "elastic-local-as",
+	"elastic.ibgp":              "elastic-ibgp",
+	"elastic.ibgp_routers":      "elastic-ibgp-routers",
+	"elastic.ibgp_skip_between": "elastic-ibgp-skip-between",
+	"elastic.sample_index":      "elastic-sample-index",
+	"elastic.sample_keep":       "elastic-sample-keep",
+	"elastic.names":             "elastic-names",
+
 	"http.listen": "http",
 	"http.allow":  "http-allow",
 }

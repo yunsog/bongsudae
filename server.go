@@ -265,6 +265,7 @@ func runTCP(ctx context.Context, listen string, allow []netip.Prefix, c *collect
 		}()
 	}
 	if hs != nil { // 이어 받은 연결들 : 옛 판에서 이미 받은 연결이라 상한을 보지 않고 자리만 셈
+		hs.waitRIBForStreams(hs.adopted)
 		for _, cr := range hs.conns(ct) {
 			slots.resume(cr)
 			start(cr)

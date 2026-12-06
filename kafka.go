@@ -43,6 +43,8 @@ type producer struct {
 	regoneAt map[string]time.Time // 토픽을 다시 읽은 시각 (topicGone, 30 초에 한 번)
 
 	famMade sync.Map // 만든 경로 종류 토픽 (0.3.0 : labeled_unicast_prefix, l3vpn, multicast_prefix 는 처음 쓸 때 만듦)
+
+	es *esOut // Elasticsearch 출력 (0.5.0, 설정 [elastic], elastic.go). nil = 끔
 }
 
 const (
@@ -81,7 +83,13 @@ func (e *errLog) flush() {
 	e.count = map[string]int{}
 }
 
+// newProducer : broker 가 빈칸이면 Kafka 없이 (0.5.0~ : cl = nil, 보내기는 Elasticsearch / TCP 스트림만)
 func newProducer(broker, prefix string) (*producer, error) {
+	if broker == "" {
+		p := &producer{prefix: prefix}
+		p.lastOK.Store(time.Now().UnixNano())
+		return p, nil
+	}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(broker),
 		kgo.ProducerLinger(20 * time.Millisecond),
@@ -126,6 +134,9 @@ func rawTopicFor(prefix string) string {
 // enableRaw : bmp_raw 토픽을 만들고 켬 (tcp 입력 시작 때, 설정 reload 의 확인 단계)
 // rawTopic 은 처음 한 번만 씀 (그 뒤로는 읽기만 : 토픽 이름은 -prefix 로 정해져 바뀌지 않음)
 func (p *producer) enableRaw(prefix string) error {
+	if p.cl == nil {
+		return nil // Kafka 없음 = bmp_raw 도 없음
+	}
 	t := rawTopicFor(prefix)
 	if err := ensureTopic(p.cl, t); err != nil {
 		return err
@@ -175,6 +186,9 @@ func (h *rawHead) value(full []byte) []byte {
 // dead : 보내기가 kafkaDeadAfter 넘게 하나도 성공하지 못했고, 그동안 실패했거나 보낼 것이 쌓여 있음
 // (조용해서 보낼 것이 없을 때는 dead 가 아님)
 func (p *producer) dead() bool {
+	if p.cl == nil {
+		return false
+	}
 	ok := time.Unix(0, p.lastOK.Load())
 	if time.Since(ok) < kafkaDeadAfter {
 		return false
@@ -185,6 +199,9 @@ func (p *producer) dead() bool {
 // ensureTopic : 토픽이 없으면 만듦. partition / replication / 보관 시간 = 옵션 -partitions / -replication / -retention
 // (설정 kafka.partitions / replication / retention, 기본 8 / 1 / 90 분 = 우리 운영 토픽과 같게). 이미 있는 토픽은 건드리지 않음
 func ensureTopic(cl *kgo.Client, topic string) error {
+	if cl == nil {
+		return nil // Kafka 없음
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	retention := strconv.FormatInt(optRetention.Milliseconds(), 10)
@@ -200,6 +217,10 @@ func ensureTopic(cl *kgo.Client, topic string) error {
 
 // send : 메시지들을 보냄 (비동기, 결과는 callback). unicast_prefix 는 규칙의 토픽마다 한 번씩 (내용 같음)
 func (p *producer) send(msgs []outMsg) {
+	p.es.put(msgs) // Elasticsearch (켰을 때, 막히지 않음)
+	if p.cl == nil {
+		return
+	}
 	for _, m := range msgs {
 		if m.kind != kindPrefix {
 			if familyKinds[m.kind] {
@@ -284,6 +305,16 @@ func (p *producer) retopic(topic string) {
 // close : 남은 것을 다 보내고 닫음 (여러 번 불러도 한 번만)
 func (p *producer) close() {
 	p.closed.Do(func() {
+		if p.es != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), esFlushWait)
+			if err := p.es.flush(ctx); err != nil {
+				log.Printf("shutdown : %v", err)
+			}
+			cancel()
+		}
+		if p.cl == nil {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := p.cl.Flush(ctx); err != nil {

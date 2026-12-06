@@ -54,3 +54,26 @@ listen =                             # HTTP API address, empty = off (restart)  
 allow  =                             # clients allowed to use the API, others get 403 (reload)      option -http-allow
                                      #   empty = everyone who can connect. e.g. 127.0.0.1, ::1, 198.51.100.0/24
 
+[stream]
+listen =                             # TCP stream address (0.5.0+), empty = off (restart)         option -stream
+                                     #   e.g. :5003. Kafka-like TSV lines over TCP, route table snapshot first (docs/kafka.md 9)
+allow  =                             # clients allowed to connect, others are closed (reload)      option -stream-allow
+                                     #   empty = everyone who can connect. e.g. 198.51.100.14
+buffer = 256                         # live line buffer per consumer in MB, full = disconnect (restart)  option -stream-buffer
+
+[elastic]
+url     =                            # Elasticsearch URL for direct output (0.5.0+), empty = off (restart)  option -elastic
+                                     #   e.g. https://192.0.2.10:9200. One document per row, daily indexes (docs/kafka.md 10)
+key     =                            # file with the API key (encoded form), empty = no auth (restart)  option -elastic-key
+ca      =                            # PEM CA for https, empty = system CAs (restart)               option -elastic-ca
+insecure = false                     # do not verify the https certificate (restart)              option -elastic-insecure
+index   = bmp                        # <index>-<date>, <index>vpn-<date>, <index>flowspec-<date> (restart)  option -elastic-index
+buffer  = 1024                       # queue in MB ; when full, new rows are dropped and counted (restart)  option -elastic-buffer
+workers = 4                          # workers building documents and sending _bulk (restart)       option -elastic-workers
+local_as =                           # local AS numbers : their peers are iBGP (Loc-RIB is not). Empty = no iBGP filter (reload)  option -elastic-local-as
+ibgp     = all                       # iBGP rows : all (stored) | none (not stored) | routers (only from ibgp_routers) (reload)  option -elastic-ibgp
+ibgp_routers =                       # with ibgp = routers, routers whose iBGP rows are stored (reload)  option -elastic-ibgp-routers
+ibgp_skip_between =                  # iBGP not stored when router and peer are both listed, e.g. route reflectors (reload)  option -elastic-ibgp-skip-between
+sample_index =                       # index of {"prefix": ...} docs : those prefixes are sampled (restart)  option -elastic-sample-index
+sample_keep  = 0.01                  # share of sampled prefix rows that are sent (reload)          option -elastic-sample-keep
+names   =                            # file of "IP<TAB>name" lines for router / peer names (reload)  option -elastic-names

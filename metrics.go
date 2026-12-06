@@ -164,6 +164,37 @@ func (c *collector) apiMetrics(w http.ResponseWriter, req *http.Request) {
 		m.val("bongsudae_routes", float64(r.routesV6), "router", r.ip, "afi", "6")
 	}
 
+	// TCP 스트림 (0.5.0, 켰을 때만)
+	if st := streamH.statsInfo(); st != nil {
+		m.head("bongsudae_stream_consumers", "gauge", "TCP stream consumers connected, by phase.")
+		n := map[string]int{"snapshot": 0, "live": 0}
+		for _, x := range st.Consumers {
+			n[x.Phase]++
+		}
+		m.val("bongsudae_stream_consumers", float64(n["snapshot"]), "phase", "snapshot")
+		m.val("bongsudae_stream_consumers", float64(n["live"]), "phase", "live")
+		m.head("bongsudae_stream_closed_total", "counter", "TCP stream connections closed or refused, by reason (slow = buffer full).")
+		for _, why := range []string{"slow", "write", "consumer", "allow", "busy", "hello", "shutdown"} {
+			m.val("bongsudae_stream_closed_total", float64(st.Closed[why]), "reason", why)
+		}
+	}
+
+	// Elasticsearch (0.5.0, 켰을 때만)
+	if e := esH.statsInfo(); e != nil {
+		m.head("bongsudae_es_docs_total", "counter", "Documents accepted by Elasticsearch.")
+		m.val("bongsudae_es_docs_total", float64(e.DocsTotal))
+		m.head("bongsudae_es_dropped_total", "counter", "Rows not sent to Elasticsearch (buffer full, or not sent before exit).")
+		m.val("bongsudae_es_dropped_total", float64(e.Dropped))
+		m.head("bongsudae_es_failed_total", "counter", "Documents rejected by Elasticsearch (mapping errors, HTTP 4xx).")
+		m.val("bongsudae_es_failed_total", float64(e.Failed))
+		m.head("bongsudae_es_badtime_total", "counter", "Documents whose BMP time was unreadable, too old or in the future (time of sending used).")
+		m.val("bongsudae_es_badtime_total", float64(e.BadTime))
+		m.head("bongsudae_es_retries_total", "counter", "Bulk requests sent again (HTTP 429 / 5xx, connection errors).")
+		m.val("bongsudae_es_retries_total", float64(e.Retries))
+		m.head("bongsudae_es_buffer_bytes", "gauge", "Bytes waiting in the Elasticsearch buffer.")
+		m.val("bongsudae_es_buffer_bytes", float64(e.BufferBytes))
+	}
+
 	// 전체 (1 분 통계의 누적)
 	m.head("bongsudae_rows_total", "counter", "unicast_prefix rows made (updated once a minute).")
 	m.val("bongsudae_rows_total", float64(cum.add), "action", "add")

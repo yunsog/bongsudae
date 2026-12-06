@@ -19,12 +19,13 @@ const statKeep = 60 // 남기는 1 분 통계 수
 
 // minuteStat : 1 분 통계 하나
 type minuteStat struct {
-	Time      string                `json:"time"`             // 이 1 분이 끝난 시각
-	Routers   int                   `json:"routers"`          // 아는 라우터 수 (down 포함)
-	Counts    map[string]int        `json:"counts"`           // route_mon, peer_up, ..., errors, add, del, msgs, not_sent, peer_up_no_open
-	Raw       *int64                `json:"raw,omitempty"`    // bmp_raw 로 보낸 수 (tcp 입력만)
-	KafkaFail int64                 `json:"kafka_fail_total"` // 시작 뒤 보내기 실패 모두
-	Topics    map[string]topicCount `json:"topics,omitempty"` // 토픽별 메시지 / 줄 (전달 규칙)
+	Time      string                `json:"time"`              // 이 1 분이 끝난 시각
+	Routers   int                   `json:"routers"`           // 아는 라우터 수 (down 포함)
+	Counts    map[string]int        `json:"counts"`            // route_mon, peer_up, ..., errors, add, del, msgs, not_sent, peer_up_no_open
+	Raw       *int64                `json:"raw,omitempty"`     // bmp_raw 로 보낸 수 (tcp 입력만)
+	KafkaFail int64                 `json:"kafka_fail_total"`  // 시작 뒤 보내기 실패 모두
+	Topics    map[string]topicCount `json:"topics,omitempty"`  // 토픽별 메시지 / 줄 (전달 규칙)
+	Elastic   *esMinuteJSON         `json:"elastic,omitempty"` // Elasticsearch 이 1 분 (0.5.0, 켰을 때만)
 	// OtherFamilies : (0.3.0, 없으면 빠짐) 모양을 몰라 NLRI hex 로만 낸 경로 수 (0.4.0~ other_family 토픽, 0.3 은 버린 MP_REACH / UNREACH 수). counts.others 의 나눔
 	OtherFamilies map[string]int `json:"other_families,omitempty"`
 	// ByRouter : 라우터별 같은 수 (0.2.0, 그 1 분에 메시지나 오류가 있던 라우터만). ?by_router=1 일 때만 내보냄
@@ -88,7 +89,7 @@ func (s *stats) counts() map[string]int {
 
 // release : 판 번호 (GitHub 태그 v<release> 와 같음, 세 자리 = Go 모듈 판). 개발 중에는 "-dev" 를 붙이고,
 // 올리는 날 떼어 냄 (0.1.0 = 11-01 첫 공개, 0.2.0 = 11-03 공개)
-const release = "0.4.0"
+const release = "0.5.0"
 
 // version : 빌드 정보의 git rev (+ 빌드 때 고친 것이 있으면 "-modified")
 func version() string {
@@ -131,6 +132,8 @@ type statsJSON struct {
 	Goroutine int           `json:"goroutines"`
 	Kafka     *kafkaJSON    `json:"kafka,omitempty"`
 	Handover  *handoverJSON `json:"handover,omitempty"` // 무중단 판 올리기 (0.2.0, tcp 입력만, handover.go)
+	Stream    *streamJSON   `json:"stream,omitempty"`   // TCP 스트림 (0.5.0, 설정 [stream], stream.go)
+	Elastic   *esJSON       `json:"elastic,omitempty"`  // Elasticsearch 출력 (0.5.0, 설정 [elastic], elastic.go)
 	Minutes   []minuteStat  `json:"minutes"`            // 오래된 것부터, 최대 60
 }
 
@@ -155,6 +158,8 @@ func (c *collector) apiStats(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	j.Handover = upg.statsInfo()
+	j.Stream = streamH.statsInfo()
+	j.Elastic = esH.statsInfo()
 	if p != nil {
 		j.Kafka = &kafkaJSON{FailsTotal: p.fails.Load(), LastOK: unixStr(p.lastOK.Load()), LastFail: unixStr(p.lastFail.Load())}
 	}

@@ -46,7 +46,7 @@ import (
 
 const (
 	stateMagic   = "bongsudae-handover\n" // 상태 파일 첫 줄
-	stateVersion = 2                      // 이 판이 쓰는 상태 파일 형식 판 : 칸을 바꾸면 올림 (1 = 0.2, 2 = 0.3 보기마다 라우팅 테이블)
+	stateVersion = 3                      // 이 판이 쓰는 상태 파일 형식 판 : 칸을 바꾸면 올림 (1 = 0.2, 2 = 0.3 보기마다 라우팅 테이블, 3 = 0.5 TCP 스트림 소비자 연결)
 	stateOldest  = 1                      // 이 판이 읽는 가장 옛 형식 (0.2 -> 0.3 도 무중단)
 	pauseWait    = 10 * time.Second       // 연결이 모두 멈추기를 기다리는 시간 (넘으면 그만두고 이어 읽음)
 	flushWait    = 20 * time.Second       // Kafka 에 남은 것을 보내는 시간
@@ -63,19 +63,20 @@ var ribLoading atomic.Bool
 
 // upgrader : 판 올리기 하나 (전역 upg). 연결 goroutine 목록, 멈춤 상태, 기록
 type upgrader struct {
-	mu      sync.Mutex
-	ln      net.Listener // BMP listener (runTCP 가 넣음)
-	httpLn  net.Listener // API listener (startAPI 가 넣음, 없으면 nil)
-	ct      *connTable
-	c       *collector
-	out     *producer
-	conns   map[*connRun]bool // 연결 goroutine -> 멈춤 (park) 했는지
-	pausing bool
-	lnPark  bool          // accept goroutine 이 멈춤
-	resume  chan struct{} // 판 올리기를 그만두면 닫음 (멈춘 goroutine 이 깨어남)
-	changed chan struct{} // park / leave 때 알림 (waitParked 가 기다림)
-	busy    atomic.Bool   // 판 올리기 하는 중 (한 번에 하나)
-	format  int           // 이번 판 올리기에 쓸 상태 형식 (checkNewBinary 가 새 실행 파일이 읽는 것 중에서 고름)
+	mu       sync.Mutex
+	ln       net.Listener // BMP listener (runTCP 가 넣음)
+	httpLn   net.Listener // API listener (startAPI 가 넣음, 없으면 nil)
+	streamLn net.Listener // TCP 스트림 listener (startStream 이 넣음, 없으면 nil). 소비자 연결은 넘기지 않음 (다시 붙어 스냅숏)
+	ct       *connTable
+	c        *collector
+	out      *producer
+	conns    map[*connRun]bool // 연결 goroutine -> 멈춤 (park) 했는지
+	pausing  bool
+	lnPark   bool          // accept goroutine 이 멈춤
+	resume   chan struct{} // 판 올리기를 그만두면 닫음 (멈춘 goroutine 이 깨어남)
+	changed  chan struct{} // park / leave 때 알림 (waitParked 가 기다림)
+	busy     atomic.Bool   // 판 올리기 하는 중 (한 번에 하나)
+	format   int           // 이번 판 올리기에 쓸 상태 형식 (checkNewBinary 가 새 실행 파일이 읽는 것 중에서 고름)
 
 	info handoverJSON // /api/stats 의 handover (mu 로 보호)
 }
@@ -340,12 +341,14 @@ func (u *upgrader) handover() (err error) {
 	t0 := time.Now()
 	u.pause()
 	var fds []int
+	var parked []*streamSub // 넘기려고 멈춘 TCP 스트림 소비자
 	path := statePath()
 	defer func() { // 여기까지 왔으면 실패 : 되돌림
 		for _, fd := range fds {
 			syscall.Close(fd)
 		}
 		os.Remove(path)
+		streamH.resumeParked(parked)
 		u.resumeAll()
 	}()
 	if err := u.waitParked(pauseWait); err != nil {
@@ -354,8 +357,22 @@ func (u *upgrader) handover() (err error) {
 	tPause := time.Since(t0)
 	ctx, cancel := context.WithTimeout(context.Background(), flushWait)
 	defer cancel()
-	if err := u.out.cl.Flush(ctx); err != nil {
-		return fmt.Errorf("kafka flush : %w", err)
+	if u.out.cl != nil {
+		if err := u.out.cl.Flush(ctx); err != nil {
+			return fmt.Errorf("kafka flush : %w", err)
+		}
+	}
+	// Elasticsearch : exec 하면 메모리의 큐가 없어지므로 여기서 보냄 (라우터는 멈춘 채, 최대 esFlushWait). 못 보낸 것은 버림 (실패로 보지 않음)
+	esCtx, esCancel := context.WithTimeout(context.Background(), esFlushWait)
+	if err := u.out.es.flush(esCtx); err != nil {
+		log.Printf("handover : %v", err)
+	}
+	esCancel()
+	// TCP 스트림 (형식 3~ = 새 판이 이어 받음) : 실시간 소비자의 버퍼를 다 쓰고 멈춤. 옛 형식이면 넘기지 않음 (exec 때 닫혀 다시 붙음)
+	if u.format >= 3 {
+		sCtx, sCancel := context.WithTimeout(context.Background(), streamParkWait)
+		parked = streamH.handoff(sCtx)
+		sCancel()
 	}
 	tFlush := time.Since(t0)
 	u.c.logStat(u.out) // 이 1 분의 통계 (새 판은 0 부터 셈)
@@ -379,6 +396,24 @@ func (u *upgrader) handover() (err error) {
 		if hs.HTTPFd, err = dup(u.httpLn.(syscall.Conn)); err != nil {
 			return fmt.Errorf("http listener fd : %w", err)
 		}
+	}
+	if u.streamLn != nil {
+		if hs.StreamFd, err = dup(u.streamLn.(syscall.Conn)); err != nil {
+			return fmt.Errorf("stream listener fd : %w", err)
+		}
+		hs.Stream = *optStream
+	}
+	for _, s := range parked {
+		sc, ok := s.conn.(syscall.Conn)
+		fd := -1
+		if ok {
+			fd, err = dup(sc)
+		}
+		if !ok || err != nil {
+			log.Printf("handover: stream %s not passed (%v)", s.addr, err)
+			continue
+		}
+		hs.Streams = append(hs.Streams, s.hand(fd))
 	}
 	for _, cr := range u.parked() {
 		sc, ok := cr.conn.(syscall.Conn)
@@ -414,8 +449,8 @@ func (u *upgrader) handover() (err error) {
 			return fmt.Errorf("fd %d : %w", fd, err)
 		}
 	}
-	log.Printf("handover: paused %d connections in %s, kafka flushed in %s, state %s (%d MB, %d routes) written in %s : exec %s",
-		len(hs.Conns), tPause.Round(time.Millisecond), (tFlush - tPause).Round(time.Millisecond), path, size>>20, nRoutes,
+	log.Printf("handover: paused %d connections in %s, kafka flushed in %s, %d stream consumers passed, state %s (%d MB, %d routes) written in %s : exec %s",
+		len(hs.Conns), tPause.Round(time.Millisecond), (tFlush - tPause).Round(time.Millisecond), len(hs.Streams), path, size>>20, nRoutes,
 		(time.Since(t0) - tFlush).Round(time.Millisecond), exePath)
 	args := append([]string{os.Args[0]}, baseArgs()...)
 	args = append(args, "-resume", path)
@@ -455,9 +490,12 @@ type handoverState struct {
 	Count        int       // 판 올리기 몇 번째 (재시작하면 0)
 	LockFd       int
 	ListenFd     int
-	HTTPFd       int    // -1 = API 없음
-	Listen, HTTP string // 옛 판의 주소 (새 판은 이 소켓을 그대로 씀 : 설정이 바뀌었으면 기록만)
-	Seq          uint64 // 줄 번호
+	HTTPFd       int          // -1 = API 없음
+	Listen, HTTP string       // 옛 판의 주소 (새 판은 이 소켓을 그대로 씀 : 설정이 바뀌었으면 기록만)
+	StreamFd     int          // (0.5.0) TCP 스트림 listener. Stream 이 빈칸이면 없음 (옛 판이 넘긴 상태에는 이 칸이 없어 0)
+	Stream       string       // 옛 판의 stream.listen
+	Streams      []streamHand // (형식 3, 0.5.0) 실시간 단계 TCP 스트림 소비자 연결
+	Seq          uint64       // 줄 번호
 	Conns        []connState
 	Resets       map[string]time.Time // reset API 마지막 시각 (10 분 제한)
 	Started      time.Time            // 처음 시작 시각 (/api/stats)
@@ -465,10 +503,11 @@ type handoverState struct {
 	Routers      []routerState
 
 	// 새 판에서만 (gob 에 안 들어감)
-	f     *os.File
-	rd    *bufio.Reader
-	peers []*peer   // 라우팅 테이블 덩어리 순서
-	owner []*router // peers[i] 의 라우터
+	adopted int // 이어 받은 TCP 스트림 소비자 수 (startStreamOpt)
+	f       *os.File
+	rd      *bufio.Reader
+	peers   []*peer   // 라우팅 테이블 덩어리 순서
+	owner   []*router // peers[i] 의 라우터
 }
 
 // connState : 라우터 연결 하나
@@ -753,6 +792,24 @@ func (hs *handoverState) listener() (net.Listener, error) {
 	return net.FileListener(f)
 }
 
+// streamListener : 이어 받은 TCP 스트림 listener (없으면 nil = startStream 이 새로 엶)
+func (hs *handoverState) streamListener() net.Listener {
+	if hs == nil || hs.Stream == "" || hs.StreamFd <= 0 {
+		return nil
+	}
+	f := fileFd(hs.StreamFd, "stream listener")
+	defer f.Close()
+	if *optStream != hs.Stream {
+		log.Printf("handover: stream.listen %q -> %q ignored, keeping the inherited socket (needs a restart)", hs.Stream, *optStream)
+	}
+	ln, err := net.FileListener(f)
+	if err != nil {
+		log.Printf("handover: stream listener : %v (opening a new one)", err)
+		return nil
+	}
+	return ln
+}
+
 // httpListener : 이어 받은 API listener (없으면 nil = startAPI 가 새로 엶)
 func (hs *handoverState) httpListener() net.Listener {
 	if hs == nil || hs.HTTPFd < 0 {
@@ -799,6 +856,20 @@ func (hs *handoverState) conns(ct *connTable) []*connRun {
 		list = append(list, cr)
 	}
 	return list
+}
+
+// waitRIBForStreams : 이어 받은 TCP 스트림 소비자가 있으면 라우팅 테이블을 다 읽을 때까지 라우터를 읽지 않음 (최대 2 분).
+// 읽는 동안 온 del 줄은 지운 경로를 못 찾아 origin_as 가 빈칸이 됨 = 이어 받은 소비자의 (프리픽스, origin) 수가 어긋남.
+// 새로 붙는 소비자는 스냅숏을 다 읽은 뒤에 보내므로 상관없음. 멈춤이 그만큼 (운영 약 9 초) 길어짐
+func (hs *handoverState) waitRIBForStreams(n int) {
+	if n == 0 || !ribLoading.Load() {
+		return
+	}
+	t0 := time.Now()
+	for ribLoading.Load() && time.Since(t0) < 2*time.Minute {
+		time.Sleep(20 * time.Millisecond)
+	}
+	log.Printf("handover: %d stream consumers resumed : waited %s for route tables before reading routers", n, time.Since(t0).Round(time.Millisecond))
 }
 
 // resumed : 연결을 모두 이어 읽기 시작함 = 라우터 멈춤 끝
@@ -941,4 +1012,15 @@ func upgradeStats(api string) (*upgradeView, error) {
 		return nil, err
 	}
 	return &v, nil
+}
+
+// closeStreams : 이어 받은 TCP 스트림 소비자 fd 를 닫음 (새 판에서 스트림을 켜지 않을 때 = 소비자가 다시 붙음)
+func (hs *handoverState) closeStreams() {
+	if hs == nil {
+		return
+	}
+	for _, x := range hs.Streams {
+		syscall.Close(x.Fd)
+	}
+	hs.Streams = nil
 }
